@@ -1,0 +1,2246 @@
+# Stalemate 0.1.0 finds Chainguard Checks that can never fail or never run,
+# and checks that reach further than they need to. https://github.com/zkdobby/stalemate
+#
+# Copy this one file into your repository:
+#   .chainguard/ci/stalemate.yaml  if you use the .chainguard/ci/ folder or have no checks yet
+#   .chainguard/stalemate.yaml     if you have a .chainguard/ci.yaml file
+#
+# It reads your .chainguard files and the list of files in the repository.
+# Then it runs each check again in a scratch copy with one tool made to fail on
+# purpose, to prove whether the check can catch that failure.
+# It has no network access and needs no settings or secrets.
+# To report problems without blocking merges, add `advisory: true` to the check.
+# To accept one finding, put `# stalemate: ignore SM101` on its line or the line above.
+#
+# This file is generated from src/stalemate.py by tools/build.py.
+# SPDX-License-Identifier: Apache-2.0
+version: 1
+environment:
+  packages: [python-3.13, py3.13-pyyaml, git, bash, jq]
+checks:
+  stalemate:
+    description: >-
+      Reads every .chainguard file, then runs each check again with one
+      tool made to fail on purpose. Fails when a check cannot fail (the
+      sabotaged tool fails and the check still passes) or can never run (path
+      filters or workdirs that match nothing). Also fails when a check reaches
+      too far (egress to any host or identities open to every pull request).
+    timeout: 10m
+    shell: python-3.13
+    script: |
+      #!/usr/bin/env python3
+      # Stalemate finds Chainguard Checks that can never fail or never run. It also
+      # finds checks that reach further than they need to.
+      #
+      # It reads the .chainguard configuration of a repository and reports each
+      # problem with the file, the line and the fix. It needs Python 3.10 or later
+      # and PyYAML. It never touches the network.
+      #
+      # Usage: python3 stalemate.py [--root DIR] [--format auto|text|checks|json]
+      #
+      # SPDX-License-Identifier: Apache-2.0
+
+      import json
+      import os
+      import re
+      import shlex
+      import shutil
+      import subprocess
+      import sys
+
+      try:
+          import yaml
+      except ImportError:  # pragma: no cover
+          sys.stderr.write("stalemate needs PyYAML. In a check, add py3.13-pyyaml to packages.\n")
+          sys.exit(2)
+
+      VERSION = "0.1.0"
+      DOC = "https://www.chainguard.dev/docs/chainguard/checks/"
+
+      # ---------------------------------------------------------------------------
+      # Rules
+
+      RULES = {
+          "SM101": ("error", "pipe hides failure", "configuration#the-script-key"),
+          "SM102": ("error", "failure ignored", "configuration#the-script-key"),
+          "SM103": ("error", "shell runs without -e", "configuration#the-cmd-key"),
+          "SM104": ("warning", "status lost in substitution", "configuration#the-script-key"),
+          "SM105": ("error", "variable never expanded", "configuration#the-cmd-key"),
+          "SM201": ("error", "pattern can never match", "configuration#run-when-files-change"),
+          "SM202": ("error", "check never runs", "configuration#run-when-files-change"),
+          "SM203": ("warning", "pattern matches no file", "configuration#run-when-files-change"),
+          "SM204": ("error", "workdir does not exist", "configuration#the-steps-key"),
+          "SM301": ("warning", "author can skip check", "configuration#run-when-an-expression-is-true"),
+          "SM302": ("error", "pull request text runs as code", "configuration#environment-variables"),
+          "SM303": ("error", "identity open to every pull request", "identity-and-trust#which-runs-get-an-identity"),
+          "SM304": ("warning", "identity selector too wide", "identity-and-trust#identity-keys"),
+          "SM305": ("warning", "trusted login not pinned", "identity-and-trust#groups"),
+          "SM306": ("warning", "deploy identity on pull requests", "identity-and-trust#use-aws"),
+          "SM401": ("error", "egress allows any host", "configuration#network-access"),
+          "SM402": ("warning", "egress wildcard on shared hosting", "configuration#network-access"),
+          "SM403": ("warning", "git input not pinned", "variations-services-caches#check-out-another-repository"),
+          "SM404": ("warning", "downloaded script runs unchecked", "configuration#network-access"),
+          "SM501": ("warning", "background process holds the log open", "configuration#how-commands-run"),
+          "SM601": ("error", "proven: check cannot fail", "configuration#how-commands-run"),
+      }
+
+      SECURITY_WORDS = re.compile(
+          r"secret|security|scan|vuln|cve|audit|leak|sast|sca\b|licen[cs]e|guard|protect|policy|stalemate|sbom|trivy|gitleaks|semgrep|osv|zizmor",
+          re.I,
+      )
+
+
+      class Finding:
+          def __init__(self, rule, file, line, check, message, fix, level=None):
+              self.rule = rule
+              self.file = file
+              self.line = max(1, int(line or 1))
+              self.check = check
+              self.message = message
+              self.fix = fix
+              self.level = level or RULES[rule][0]
+              self.ignored = False
+              self.tool = None  # the tool whose failure the finding says is lost
+              self.proven = False  # the sabotage test confirmed it
+              self.disproved = False  # the sabotage test showed the check fails after all
+
+          def as_dict(self):
+              return {
+                  "rule": self.rule,
+                  "level": self.level,
+                  "title": RULES[self.rule][1],
+                  "file": self.file,
+                  "line": self.line,
+                  "check": self.check,
+                  "message": self.message,
+                  "fix": self.fix,
+                  "docs": DOC + RULES[self.rule][2],
+                  "ignored": self.ignored,
+                  "proven": self.proven,
+                  "disproved": self.disproved,
+              }
+
+
+      # ---------------------------------------------------------------------------
+      # YAML with line numbers
+
+
+      class LDict(dict):
+          pass
+
+
+      class LList(list):
+          pass
+
+
+      class LineLoader(yaml.SafeLoader):
+          pass
+
+
+      def _mapping(loader, node):
+          loader.flatten_mapping(node)
+          d = LDict()
+          d.line = node.start_mark.line + 1
+          d.key_lines = {}
+          d.val_info = {}
+          for knode, vnode in node.value:
+              key = loader.construct_object(knode, deep=True)
+              try:
+                  hash(key)
+              except TypeError:
+                  key = str(key)
+              d[key] = loader.construct_object(vnode, deep=True)
+              d.key_lines[key] = knode.start_mark.line + 1
+              d.val_info[key] = (vnode.start_mark.line + 1, getattr(vnode, "style", None))
+          return d
+
+
+      def _sequence(loader, node):
+          out = LList(loader.construct_object(c, deep=True) for c in node.value)
+          out.line = node.start_mark.line + 1
+          out.item_lines = [c.start_mark.line + 1 for c in node.value]
+          out.item_info = [(c.start_mark.line + 1, getattr(c, "style", None)) for c in node.value]
+          return out
+
+
+      LineLoader.add_constructor("tag:yaml.org,2002:map", _mapping)
+      LineLoader.add_constructor("tag:yaml.org,2002:seq", _sequence)
+
+
+      def key_line(d, key, default=1):
+          if isinstance(d, LDict):
+              return d.key_lines.get(key, getattr(d, "line", default))
+          return default
+
+
+      def text_base(d, key):
+          """Line of the first content line of a scalar value, for mapping lines inside it."""
+          if not isinstance(d, LDict) or key not in d.val_info:
+              return 1
+          line, style = d.val_info[key]
+          if style in ("|", ">"):
+              return line + 1
+          return line
+
+
+      def seq_line(seq, i, default=1):
+          if isinstance(seq, LList) and i < len(seq.item_lines):
+              return seq.item_lines[i]
+          return default
+
+
+      # ---------------------------------------------------------------------------
+      # Shell parsing, just enough to see pipelines, lists and redirections.
+
+
+      class Word:
+          def __init__(self, text, raw, line, quoted):
+              self.text = text  # quotes removed
+              self.raw = raw  # as written
+              self.line = line  # 0-based line inside the script
+              self.quoted = quoted
+
+
+      class Command:
+          def __init__(self):
+              self.words = []
+              self.sep = ""  # operator that follows: | |& || && ; & \n or ""
+              self.line = 0
+              self.in_condition = False
+
+          @property
+          def argv(self):
+              return [w.text for w in self.words if not w.text.startswith("\0")]
+
+          def raw(self):
+              return " ".join(w.raw for w in self.words)
+
+
+      REDIR_RE = re.compile(r"^(\d*|&)(>>|>&|>\||>|<<<|<<-|<<|<>|<&|<)(&?[\d-]*)?$")
+
+
+      def tokenize(script):
+          """Split a shell script into a flat list of Commands with separators."""
+          cmds = []
+          cur = Command()
+          i = 0
+          n = len(script)
+          line = 0
+          pending_heredocs = []
+
+          def push_word(text, raw, wline, quoted):
+              if not cur.words:
+                  cur.line = wline
+              cur.words.append(Word(text, raw, wline, quoted))
+
+          def end_cmd(sep):
+              nonlocal cur
+              if cur.words or sep in ("|", "|&", "||", "&&"):
+                  cur.sep = sep
+                  cmds.append(cur)
+              elif cmds and sep in ("\n", ";", "&") and cmds[-1].sep in ("", "\n"):
+                  pass
+              cur = Command()
+
+          while i < n:
+              c = script[i]
+              if c == "\\" and i + 1 < n and script[i + 1] == "\n":
+                  i += 2
+                  line += 1
+                  continue
+              if c == "\n":
+                  end_cmd("\n")
+                  line += 1
+                  i += 1
+                  # skip heredoc bodies
+                  while pending_heredocs:
+                      delim, strip = pending_heredocs.pop(0)
+                      while i < n:
+                          j = script.find("\n", i)
+                          if j == -1:
+                              j = n
+                          body = script[i:j]
+                          i = j + 1
+                          line += 1
+                          if (body.lstrip("\t") if strip else body) == delim:
+                              break
+                  continue
+              if c in " \t\r":
+                  i += 1
+                  continue
+              if c == "#" :
+                  j = script.find("\n", i)
+                  i = n if j == -1 else j
+                  continue
+              if c == ";":
+                  if script.startswith(";;", i):
+                      end_cmd(";")
+                      i += 2
+                      continue
+                  end_cmd(";")
+                  i += 1
+                  continue
+              if c == "|":
+                  if script.startswith("||", i):
+                      end_cmd("||")
+                      i += 2
+                  elif script.startswith("|&", i):
+                      end_cmd("|&")
+                      i += 2
+                  else:
+                      end_cmd("|")
+                      i += 1
+                  continue
+              if c == "&":
+                  if script.startswith("&&", i):
+                      end_cmd("&&")
+                      i += 2
+                      continue
+                  if script.startswith("&>", i):
+                      pass  # redirection, read as a word below
+                  else:
+                      end_cmd("&")
+                      i += 1
+                      continue
+              if c in "()":
+                  # grouping and subshells: treat as a list boundary
+                  end_cmd(";")
+                  i += 1
+                  continue
+              # a word
+              start = i
+              wline = line
+              text = []
+              quoted = False
+              depth = 0
+              while i < n:
+                  c = script[i]
+                  if depth == 0:
+                      if c in " \t\r\n;|" or c == ")":
+                          break
+                      if c == "&" and not script.startswith("&>", i) and not (i > start and script[i - 1] in "<>"):
+                          break
+                      if c == "(":
+                          if i > start and script[i - 1] in "<>":
+                              depth += 1
+                              text.append(c)
+                              i += 1
+                              continue
+                          break
+                  if c == "\\" and i + 1 < n:
+                      if script[i + 1] == "\n":
+                          i += 2
+                          line += 1
+                          continue
+                      text.append(script[i + 1])
+                      i += 2
+                      continue
+                  if c == "'" and depth == 0:
+                      quoted = True
+                      j = script.find("'", i + 1)
+                      if j == -1:
+                          j = n
+                      text.append(script[i + 1:j])
+                      line += script.count("\n", i, j)
+                      i = j + 1
+                      continue
+                  if c == '"' and depth == 0:
+                      quoted = True
+                      j = i + 1
+                      buf = []
+                      sub = 0
+                      while j < n:
+                          ch = script[j]
+                          if ch == "\\" and j + 1 < n:
+                              buf.append(script[j:j + 2])
+                              j += 2
+                              continue
+                          if ch == "$" and j + 1 < n and script[j + 1] == "(":
+                              sub += 1
+                              buf.append("$(")
+                              j += 2
+                              continue
+                          if ch == ")" and sub:
+                              sub -= 1
+                          if ch == '"' and not sub:
+                              break
+                          buf.append(ch)
+                          j += 1
+                      s = "".join(buf)
+                      text.append(s)
+                      line += s.count("\n")
+                      i = j + 1
+                      continue
+                  if c == "`":
+                      j = script.find("`", i + 1)
+                      if j == -1:
+                          j = n
+                      text.append(script[i:j + 1])
+                      line += script.count("\n", i, j)
+                      i = j + 1
+                      continue
+                  if c == "$" and i + 1 < n and script[i + 1] == "(":
+                      depth += 1
+                      text.append("$(")
+                      i += 2
+                      continue
+                  if c == "(" and depth:
+                      depth += 1
+                  if c == ")" and depth:
+                      depth -= 1
+                      text.append(c)
+                      i += 1
+                      continue
+                  if c == "\n":
+                      line += 1
+                  text.append(c)
+                  i += 1
+              raw = script[start:i]
+              word = "".join(text)
+              if not raw:
+                  i += 1
+                  continue
+              if not quoted and REDIR_RE.match(raw):
+                  # redirection operator on its own; the target is the next word
+                  push_word("\0redir:" + raw, raw, wline, False)
+                  if raw.endswith("<<") or raw.endswith("<<-"):
+                      # delimiter follows as the next word; handled after it is read
+                      pass
+                  continue
+              m = re.match(r"^(\d*|&)(>>|>&|>|<<-|<<|<&|<)(.+)$", raw) if not quoted or raw[:1] in "<>&0123456789" else None
+              if m and not raw.startswith("$"):
+                  push_word("\0redir:" + m.group(1) + m.group(2) + m.group(3), raw, wline, False)
+                  if m.group(2) in ("<<", "<<-"):
+                      pending_heredocs.append((m.group(3).strip("'\""), m.group(2) == "<<-"))
+                  continue
+              if cur.words and cur.words[-1].text.startswith("\0redir:") and cur.words[-1].raw in ("<<", "<<-"):
+                  pending_heredocs.append((word, cur.words[-1].raw == "<<-"))
+                  cur.words[-1].text = "\0redir:" + cur.words[-1].raw + word
+                  continue
+              if cur.words and cur.words[-1].text.startswith("\0redir:") and cur.words[-1].raw in (">", ">>", "2>", "2>>", "&>", "<", "1>"):
+                  cur.words[-1].text += word
+                  continue
+              push_word(word, raw, wline, quoted)
+          end_cmd("")
+          return cmds
+
+
+      KEYWORDS_PREFIX = {"then", "do", "else", "elif", "if", "while", "until", "!", "{", "}", "time"}
+      KEYWORDS_ALONE = {"fi", "done", "esac", "}", "{", "then", "do", "else"}
+
+
+      def strip_prefix(argv):
+          """Drop keywords, assignments and wrappers to find the program a command runs."""
+          out = list(argv)
+          while out:
+              w = out[0]
+              if w in KEYWORDS_PREFIX:
+                  out.pop(0)
+                  continue
+              if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", w):
+                  out.pop(0)
+                  continue
+              if w in ("command", "exec", "nice", "nohup", "sudo", "builtin"):
+                  out.pop(0)
+                  continue
+              if w == "env":
+                  out.pop(0)
+                  while out and (out[0].startswith("-") or "=" in out[0]):
+                      out.pop(0)
+                  continue
+              if w == "timeout":
+                  out.pop(0)
+                  while out and out[0].startswith("-"):
+                      out.pop(0)
+                  if out:
+                      out.pop(0)  # duration
+                  continue
+              if w == "su-exec":
+                  out = out[2:]
+                  continue
+              if w == "xargs":
+                  out.pop(0)
+                  while out and out[0].startswith("-"):
+                      flag = out.pop(0)
+                      if flag in ("-I", "-n", "-P", "-L", "-d", "-s", "-E", "-a"):
+                          if out:
+                              out.pop(0)
+                  continue
+              break
+          return out
+
+
+      ANY = None
+      RUNNERS = {
+          "go": {"test", "vet", "build", "run", "install", "generate", "tool"},
+          "cargo": ANY, "rustc": ANY, "npm": {"test", "t", "tst", "run", "run-script", "ci", "install", "i", "exec", "x", "audit", "pack", "publish"},
+          "pnpm": ANY, "yarn": ANY, "bun": ANY, "npx": ANY, "pnpx": ANY, "bunx": ANY, "deno": ANY, "node": ANY, "tsx": ANY, "ts-node": ANY,
+          "python": ANY, "python3": ANY, "pytest": ANY, "py.test": ANY, "tox": ANY, "nox": ANY, "uv": {"run", "sync", "pip", "build", "tool"}, "uvx": ANY,
+          "poetry": {"run", "install", "build", "check"}, "pip": {"install"}, "pip3": {"install"}, "hatch": ANY, "pdm": ANY,
+          "make": ANY, "gmake": ANY, "cmake": ANY, "ctest": ANY, "ninja": ANY, "bazel": ANY, "bazelisk": ANY, "meson": ANY, "just": ANY, "task": ANY,
+          "mvn": ANY, "mvnw": ANY, "gradle": ANY, "gradlew": ANY, "ant": ANY, "sbt": ANY, "java": ANY, "javac": ANY,
+          "jest": ANY, "vitest": ANY, "mocha": ANY, "ava": ANY, "karma": ANY, "playwright": ANY, "cypress": ANY,
+          "eslint": ANY, "prettier": ANY, "tsc": ANY, "biome": ANY, "oxlint": ANY, "stylelint": ANY, "knip": ANY,
+          "ruff": ANY, "mypy": ANY, "pyright": ANY, "flake8": ANY, "black": ANY, "pylint": ANY, "isort": ANY, "bandit": ANY, "pip-audit": ANY,
+          "golangci-lint": ANY, "staticcheck": ANY, "govulncheck": ANY, "shellcheck": ANY, "hadolint": ANY, "actionlint": ANY, "zizmor": ANY,
+          "semgrep": ANY, "gitleaks": ANY, "trufflehog": ANY, "trivy": ANY, "grype": ANY, "osv-scanner": ANY, "codespell": ANY, "lychee": ANY,
+          "markdownlint": ANY, "markdownlint-cli2": ANY, "yamllint": ANY, "tflint": ANY, "terraform": {"validate", "plan", "fmt", "test", "init"}, "tofu": ANY,
+          "checkov": ANY, "kubeconform": ANY, "kubeval": ANY, "helm": {"lint", "template", "test"}, "conftest": ANY, "opa": {"test", "eval", "check"},
+          "bats": ANY, "rspec": ANY, "rake": ANY, "bundle": {"exec"}, "phpunit": ANY, "pest": ANY, "composer": ANY, "php": ANY, "dotnet": ANY,
+          "swift": ANY, "xcodebuild": ANY, "mix": ANY, "rebar3": ANY, "zig": ANY, "dune": ANY, "stack": ANY, "cabal": ANY, "busted": ANY,
+          "docker": {"build", "run", "compose", "buildx"}, "chainctl": {"checks"}, "melange": ANY, "apko": ANY, "ko": ANY,
+      }
+      SCRIPT_EXT = re.compile(r"\.(sh|bash|py|js|mjs|cjs|ts|rb|pl)$")
+
+
+      def runner_of(argv):
+          """Return a short name of the program if its exit status is a verdict."""
+          words = strip_prefix(argv)
+          if not words:
+              return None
+          prog = words[0]
+          base = prog.rsplit("/", 1)[-1]
+          if re.match(r"^python3?(\.\d+)?$", base):
+              base = "python"
+          if base in ("sh", "bash", "ash", "dash", "zsh"):
+              rest = [w for w in words[1:] if not w.startswith("-")]
+              if rest and SCRIPT_EXT.search(rest[0]):
+                  return rest[0]
+              return None
+          if base in RUNNERS:
+              subs = RUNNERS[base]
+              if subs is ANY:
+                  if len(words) > 1 and words[1] in ("--version", "-v", "-V", "version", "--help", "-h"):
+                      return None
+                  return base
+              if len(words) > 1 and words[1] in subs:
+                  return base + " " + words[1]
+              return None
+          if prog.startswith("./") or prog.startswith("bin/") or prog.startswith("scripts/") or SCRIPT_EXT.search(prog):
+              return prog
+          return None
+
+
+      def script_refs(argv):
+          """Paths of script files that a command runs, such as `bash ci/test.sh` or `./run.sh`."""
+          words = strip_prefix(argv)
+          if not words:
+              return []
+          base = words[0].rsplit("/", 1)[-1]
+          if base in ("sh", "bash", "ash", "dash", "zsh", "source", "."):
+              rest = [w for w in words[1:] if not w.startswith("-")]
+              if "-c" in words:
+                  return []
+              return rest[:1]
+          if "/" in words[0] or SCRIPT_EXT.search(words[0]):
+              return [words[0]]
+          return []
+
+
+      def tool_key(r):
+          """The name a tool goes by in findings and in the sabotage test."""
+          if r is None:
+              return None
+          if r.startswith("file:"):
+              return r
+          if "/" in r or SCRIPT_EXT.search(r):
+              r = r[2:] if r.startswith("./") else r
+              return "file:" + r
+          return r
+
+
+      def has_redirect(cmd, fd):
+          """True if the command sends fd 1 or 2 somewhere other than the log."""
+          for w in cmd.words:
+              if not w.text.startswith("\0redir:"):
+                  continue
+              r = w.text[len("\0redir:"):]
+              if r.startswith("&>") or r.startswith("&>>"):
+                  return True
+              if fd == 1 and re.match(r"^1?>>?[^&]", r):
+                  return True
+              if fd == 2 and re.match(r"^2>>?[^&]", r):
+                  return True
+              if fd == 2 and re.match(r"^2>&1", r):
+                  # stderr goes where stdout goes
+                  return any(re.match(r"^1?>>?[^&]", x.text[len("\0redir:"):]) for x in cmd.words if x.text.startswith("\0redir:"))
+          return False
+
+
+      OUTPUT_FLAGS = ("--output", "-o", "--out", "--report-path", "--report", "--output-file", "--json-output",
+                      "--sarif-file", "--sarif", "--json-report-file", "--junitxml", "--junit-xml", "--outfile", "--results")
+
+
+      def output_paths(cmd):
+          """Files a command writes its report to, from redirections and output flags."""
+          out = []
+          argv = cmd.argv
+          for k, a in enumerate(argv):
+              for flag in OUTPUT_FLAGS:
+                  if a == flag and k + 1 < len(argv):
+                      out.append(argv[k + 1])
+                  elif a.startswith(flag + "="):
+                      out.append(a.split("=", 1)[1])
+          for w in cmd.words:
+              if w.text.startswith("\0redir:"):
+                  m = re.match(r"^\d*>>?(.+)$", w.text[len("\0redir:"):])
+                  if m and not m.group(1).startswith("&") and m.group(1) != "/dev/null":
+                      out.append(m.group(1))
+          return [o for o in out if o and o not in (".", "-")]
+
+
+      def set_flags(argv):
+          """Read `set` options. Returns dict of option -> bool for errexit and pipefail."""
+          out = {}
+          words = argv[1:]
+          k = 0
+          while k < len(words):
+              w = words[k]
+              if w in ("-o", "+o") and k + 1 < len(words):
+                  name = words[k + 1]
+                  if name in ("pipefail", "errexit"):
+                      out[name] = w == "-o"
+                  k += 2
+                  continue
+              if re.match(r"^[-+][a-zA-Z]+$", w):
+                  on = w[0] == "-"
+                  letters = w[1:]
+                  if "e" in letters:
+                      out["errexit"] = on
+                  if letters.endswith("o") and k + 1 < len(words):
+                      name = words[k + 1]
+                      if name in ("pipefail", "errexit"):
+                          out[name] = on
+                      k += 2
+                      continue
+              k += 1
+          return out
+
+
+      def short(text, limit=70):
+          text = " ".join(text.split())
+          return text if len(text) <= limit else text[: limit - 3] + "..."
+
+
+      # ---------------------------------------------------------------------------
+      # Repository model
+
+
+      class Repo:
+          def __init__(self, root):
+              self.root = os.path.abspath(root)
+              self.files = self._list_files()
+              self.fileset = set(self.files)
+              self.dirs = set()
+              for f in self.files:
+                  parts = f.split("/")[:-1]
+                  for k in range(1, len(parts) + 1):
+                      self.dirs.add("/".join(parts[:k]))
+
+          def _list_files(self):
+              try:
+                  out = subprocess.run(
+                      ["git", "-c", "safe.directory=*", "-C", self.root, "ls-files", "-z"],
+                      capture_output=True, check=True, timeout=60,
+                  ).stdout.decode("utf-8", "replace")
+                  files = [f for f in out.split("\0") if f]
+                  if files:
+                      return files
+              except (OSError, subprocess.SubprocessError):
+                  pass
+              files = []
+              for dirpath, dirnames, filenames in os.walk(self.root):
+                  dirnames[:] = [d for d in dirnames if d not in (".git", "node_modules", ".venv", "venv", "__pycache__")]
+                  for fn in filenames:
+                      rel = os.path.relpath(os.path.join(dirpath, fn), self.root)
+                      files.append(rel.replace(os.sep, "/"))
+              return files
+
+
+      def compile_changed(pattern):
+          """Turn a when.changed pattern into a regex, following the Checks rules."""
+          if pattern.startswith("/") or pattern.startswith("./"):
+              return None
+          segs = pattern.split("/")
+          out = ""
+          for idx, seg in enumerate(segs):
+              last = idx == len(segs) - 1
+              if seg == "**":
+                  out += ".+" if last else "(?:[^/]+/)*"
+                  continue
+              k = 0
+              part = ""
+              while k < len(seg):
+                  ch = seg[k]
+                  if ch == "*":
+                      while k < len(seg) and seg[k] == "*":
+                          k += 1
+                      part += "[^/]*"
+                      continue
+                  if ch == "?":
+                      part += "[^/]"
+                  elif ch == "[":
+                      j = seg.find("]", k + 1)
+                      if j == -1:
+                          part += re.escape(ch)
+                      else:
+                          part += "[" + seg[k + 1:j].replace("\\", "\\\\") + "]"
+                          k = j + 1
+                          continue
+                  else:
+                      part += re.escape(ch)
+                  k += 1
+              out += part + ("" if last else "/")
+          try:
+              return re.compile("^" + out + "$")
+          except re.error:
+              return None
+
+
+      def is_path_pattern(pattern):
+          """True when the pattern starts with a named folder or file, such as src/** or go.mod."""
+          first = pattern.split("/")[0]
+          return bool(first) and not any(ch in first for ch in "*?[")
+
+
+      def pattern_problem(pattern):
+          if pattern.startswith("/"):
+              return "starts with /, and Checks patterns are relative to the repository root, so it never matches", pattern.lstrip("/")
+          if pattern.startswith("./"):
+              return "starts with ./, which Checks never matches", pattern[2:]
+          if "{" in pattern and "}" in pattern and "," in pattern:
+              return "uses braces, which have no special meaning in Checks, so it only matches a file whose name has the braces in it", None
+          if pattern.startswith("!"):
+              return "starts with !, which has no special meaning in Checks, so it does not exclude anything", None
+          return None
+
+
+      # ---------------------------------------------------------------------------
+      # Loading the configuration
+
+
+      class Unit:
+          """One thing that runs: a check, a foreach variation or a planner."""
+
+          def __init__(self, file, wf, name, node, env, kind="check"):
+              self.file = file
+              self.wf = wf
+              self.name = name
+              self.node = node
+              self.env = env if isinstance(env, dict) else {}
+              self.kind = kind
+              self.line = getattr(node, "line", 1)
+
+          @property
+          def label(self):
+              return "%s/%s" % (self.wf, self.name)
+
+          @property
+          def advisory(self):
+              return bool(self.node.get("advisory")) if isinstance(self.node, dict) else False
+
+
+      class Config:
+          def __init__(self, repo):
+              self.repo = repo
+              self.docs = {}  # rel path -> parsed document
+              self.raw = {}  # rel path -> list of lines
+              self.errors = []
+              self.units = []
+              self.identities = None
+              self.identities_file = None
+              self.envs = {}
+              self._load()
+
+          def _read(self, rel):
+              path = os.path.join(self.repo.root, rel)
+              try:
+                  with open(path, encoding="utf-8") as fh:
+                      text = fh.read()
+              except OSError as exc:
+                  self.errors.append("%s: %s" % (rel, exc))
+                  return None
+              self.raw[rel] = text.splitlines()
+              try:
+                  doc = yaml.load(text, Loader=LineLoader)
+              except yaml.YAMLError as exc:
+                  self.errors.append("%s: not valid YAML (%s)" % (rel, str(exc).splitlines()[0]))
+                  return None
+              self.docs[rel] = doc
+              return doc
+
+          def _load(self):
+              cg = os.path.join(self.repo.root, ".chainguard")
+              if not os.path.isdir(cg):
+                  return
+              check_files = []
+              ci_dir = os.path.join(cg, "ci")
+              if os.path.isdir(ci_dir):
+                  for fn in sorted(os.listdir(ci_dir)):
+                      if fn.endswith(".yaml") and fn != "identities.yaml":
+                          check_files.append(".chainguard/ci/" + fn)
+                  env_dir = os.path.join(ci_dir, "env")
+                  if os.path.isdir(env_dir):
+                      for fn in sorted(os.listdir(env_dir)):
+                          if fn.endswith(".yaml"):
+                              rel = ".chainguard/ci/env/" + fn
+                              doc = self._read(rel)
+                              if isinstance(doc, dict):
+                                  self.envs[fn[:-5]] = doc.get("environment", doc)
+                  ident = ".chainguard/ci/identities.yaml"
+                  if os.path.isfile(os.path.join(self.repo.root, ident)):
+                      self.identities = self._read(ident)
+                      self.identities_file = ident
+              for fn in sorted(os.listdir(cg)):
+                  if not fn.endswith(".yaml"):
+                      continue
+                  rel = ".chainguard/" + fn
+                  if fn in ("actions.yaml", "images.yaml", "source.yaml"):
+                      continue
+                  check_files.append(rel)
+              for rel in check_files:
+                  doc = self._read(rel)
+                  if not isinstance(doc, dict):
+                      continue
+                  if not any(k in doc for k in ("checks", "plans", "environment", "version")):
+                      continue
+                  if rel.endswith("develop.yaml") and "checks" not in doc:
+                      continue
+                  wf = os.path.basename(rel)[:-5]
+                  file_env = doc.get("environment")
+                  checks = doc.get("checks") or {}
+                  if isinstance(checks, dict):
+                      for name, node in checks.items():
+                          if not isinstance(node, dict):
+                              continue
+                          env = self._env_for(node, file_env)
+                          unit = Unit(rel, wf, str(name), node, env)
+                          unit.line = key_line(checks, name, unit.line)
+                          self.units.append(unit)
+                  plans = doc.get("plans") or {}
+                  if isinstance(plans, dict):
+                      for name, node in plans.items():
+                          if isinstance(node, dict):
+                              self.units.append(Unit(rel, wf, "plans." + str(name), node, node.get("environment"), kind="plan"))
+
+          def _env_for(self, node, file_env):
+              env = node.get("environment")
+              if isinstance(env, dict):
+                  return env
+              if isinstance(env, str):
+                  return self.envs.get(env, {})
+              if isinstance(file_env, dict):
+                  return file_env
+              return self.envs.get("default", {})
+
+
+      # ---------------------------------------------------------------------------
+      # The linter
+
+
+      class Linter:
+          def __init__(self, root):
+              self.repo = Repo(root)
+              self.cfg = Config(self.repo)
+              self.findings = []
+
+          def add(self, rule, unit_or_file, line, message, fix, level=None, check=None, tool=None):
+              if check is None and not isinstance(unit_or_file, Unit):
+                  m = re.search(r"`([a-z0-9-]+)`", message)
+                  check = ("identity %s" % m.group(1)) if m and rule in ("SM303", "SM304", "SM306") else ""
+              if isinstance(unit_or_file, Unit):
+                  file = getattr(self, "_file_override", None) or unit_or_file.file
+                  check = check or unit_or_file.label
+              else:
+                  file = unit_or_file
+              finding = Finding(rule, file, line, check or "", message, fix, level)
+              finding.tool = tool_key(tool) if tool else None
+              self.findings.append(finding)
+              return finding
+
+          def run(self, prove=False):
+              for unit in self.cfg.units:
+                  self.lint_commands(unit)
+                  self.lint_when(unit)
+                  self.lint_workdir(unit)
+                  self.lint_network(unit)
+                  self.lint_inputs(unit)
+                  self.lint_vars_injection(unit)
+              self.lint_identities()
+              self.prover = None
+              if prove and self.cfg.units:
+                  self.prover = Prover(self)
+                  self.prover.run()
+              self.apply_ignores()
+              self.findings.sort(key=lambda f: (f.level != "error", f.file, f.line, f.rule))
+              return self.findings
+
+          # -- commands -----------------------------------------------------------
+
+          def scripts_of(self, unit):
+              """Yield (text, base_line, shell_kind, errexit, pipefail, where) for each command of a unit."""
+              node = unit.node
+              items = []
+              shell = node.get("shell")
+              if "script" in node and isinstance(node.get("script"), str):
+                  items.append((node["script"], text_base(node, "script"), shell, "script", node))
+              if "cmd" in node:
+                  items.append((node["cmd"], key_line(node, "cmd"), None, "cmd", node))
+              steps = node.get("steps")
+              if isinstance(steps, list):
+                  for idx, st in enumerate(steps):
+                      if not isinstance(st, dict):
+                          continue
+                      if isinstance(st.get("script"), str):
+                          items.append((st["script"], text_base(st, "script"), st.get("shell"), "script", st))
+                      if "cmd" in st:
+                          items.append((st["cmd"], key_line(st, "cmd", seq_line(steps, idx)), None, "cmd", st))
+              for value, base, sh, kind, holder in items:
+                  if kind == "script":
+                      interp = str(sh or "sh").split()[0].rsplit("/", 1)[-1]
+                      if not re.match(r"^(sh|bash|busybox|ash|dash|zsh)(-[\d.]+)?$", interp):
+                          continue  # python, node, ruby or perl script
+                      yield value, base, True, False, "script", holder
+                      continue
+                  argv, line = self.cmd_argv(holder, value)
+                  if argv is None:
+                      continue
+                  sh_script = self.shell_c(argv)
+                  if sh_script is not None:
+                      errexit, pipefail, text = sh_script
+                      yield text, line, errexit, pipefail, "cmd", holder
+
+          def cmd_argv(self, holder, value):
+              line = key_line(holder, "cmd")
+              if isinstance(value, list):
+                  return [str(v) for v in value], line
+              if isinstance(value, str):
+                  import shlex
+                  try:
+                      return shlex.split(value), line
+                  except ValueError:
+                      return None, line
+              return None, line
+
+          def shell_c(self, argv):
+              if not argv:
+                  return None
+              base = argv[0].rsplit("/", 1)[-1]
+              if base not in ("sh", "bash", "ash", "dash", "zsh"):
+                  return None
+              if "-c" not in argv and not any(re.match(r"^-[a-z]*c$", a) for a in argv[1:]):
+                  return None
+              errexit = False
+              pipefail = False
+              k = 1
+              text = None
+              while k < len(argv):
+                  a = argv[k]
+                  if a == "-o" and k + 1 < len(argv):
+                      if argv[k + 1] == "pipefail":
+                          pipefail = True
+                      if argv[k + 1] == "errexit":
+                          errexit = True
+                      k += 2
+                      continue
+                  if re.match(r"^-[a-zA-Z]+$", a):
+                      if "e" in a:
+                          errexit = True
+                      if a.endswith("o") and k + 1 < len(argv):
+                          if argv[k + 1] == "pipefail":
+                              pipefail = True
+                          k += 2
+                          if "c" in a and k < len(argv):
+                              text = argv[k]
+                              break
+                          continue
+                      if "c" in a and k + 1 < len(argv):
+                          text = argv[k + 1]
+                          break
+                  k += 1
+              if text is None:
+                  return None
+              return errexit, pipefail, text
+
+          def lint_cmd_list(self, unit, holder, argv, line):
+              base = argv[0].rsplit("/", 1)[-1] if argv else ""
+              if base in ("sh", "bash", "ash", "dash", "zsh"):
+                  return
+              for a in argv:
+                  m = re.search(r"\$\{?([A-Za-z_][A-Za-z0-9_]*)", a)
+                  if m:
+                      self.add(
+                          "SM105", unit, line,
+                          "`cmd` runs `%s` without a shell, so the program gets the literal text `%s` instead of the variable's value." % (short(shlex.join(argv), 60), m.group(0)),
+                          "Use `script: %s` instead of `cmd:`, so the shell expands the variable." % short(shlex.join(argv).replace("'", '"'), 70),
+                      )
+                      return
+
+          def lint_commands(self, unit):
+              holders = [unit.node]
+              if isinstance(unit.node.get("steps"), list):
+                  holders += [st for st in unit.node["steps"] if isinstance(st, dict)]
+              for h in holders:
+                  if isinstance(h.get("cmd"), list):
+                      self.lint_cmd_list(unit, h, [str(v) for v in h["cmd"]], key_line(h, "cmd"))
+              for text, base, errexit, pipefail, kind, holder in self.scripts_of(unit):
+                  self.lint_shell(unit, text, base, errexit, pipefail, kind)
+              for rel, text in self.script_files(unit):
+                  first = text.split("\n", 1)[0]
+                  errexit = bool(re.match(r"^#!.*\s-[a-z]*e", first))
+                  self._file_override = rel
+                  try:
+                      self.lint_shell(unit, text, 1, errexit, False, "file")
+                  finally:
+                      self._file_override = None
+
+          def script_files(self, unit):
+              """Shell script files in the repository that a check runs, directly or from another script."""
+              cache = getattr(self, "_script_cache", None)
+              if cache is None:
+                  cache = self._script_cache = {}
+              if id(unit) in cache:
+                  return cache[id(unit)]
+              texts = [t for t, _, _, _, _, _ in self.scripts_of(unit)]
+              refs = []
+              holders = [unit.node] + [st for st in (unit.node.get("steps") or []) if isinstance(st, dict)]
+              for h in holders:
+                  if isinstance(h.get("cmd"), (list, str)):
+                      try:
+                          argv = [str(x) for x in h["cmd"]] if isinstance(h["cmd"], list) else shlex.split(str(h["cmd"]))
+                      except ValueError:
+                          argv = []
+                      refs += script_refs(argv)
+              out = []
+              seen = set()
+              while texts or refs:
+                  if texts:
+                      for c in tokenize(texts.pop()):
+                          refs += script_refs(c.argv)
+                  while refs:
+                      f = refs.pop()
+                      rel = os.path.normpath(f[2:] if f.startswith("./") else f)
+                      if rel in seen or rel not in self.repo.fileset:
+                          continue
+                      seen.add(rel)
+                      try:
+                          with open(os.path.join(self.repo.root, rel), encoding="utf-8", errors="replace") as fh:
+                              body = fh.read(200000)
+                      except OSError:
+                          continue
+                      first = body.split("\n", 1)[0]
+                      if rel.endswith((".sh", ".bash")) or re.match(r"^#!.*\b(ba|da|a|z)?sh\b", first):
+                          out.append((rel, body))
+                          texts.append(body)
+              cache[id(unit)] = out
+              return out
+
+          def lint_shell(self, unit, text, base, errexit, pipefail, kind):
+              cmds = tokenize(text)
+              uses_pipestatus = "PIPESTATUS" in text or "pipestatus" in text
+              n = len(cmds)
+              # mark conditions of if/while/until
+              cond = False
+              for c in cmds:
+                  argv = c.argv
+                  if argv and argv[0] in ("then", "do", "else"):
+                      cond = False
+                  if argv and argv[0] in ("if", "while", "until", "elif"):
+                      cond = True
+                  c.in_condition = cond
+              k = 0
+              while k < n:
+                  c = cmds[k]
+                  argv = c.argv
+                  line = base + c.line
+                  if argv and argv[0] == "set":
+                      flags = set_flags(argv)
+                      errexit = flags.get("errexit", errexit)
+                      pipefail = flags.get("pipefail", pipefail)
+                  # gather a pipeline starting at k
+                  pipe = [c]
+                  j = k
+                  while cmds[j].sep in ("|", "|&") and j + 1 < n:
+                      j += 1
+                      pipe.append(cmds[j])
+                  last = pipe[-1]
+                  # SM101: a runner before the last stage, no pipefail
+                  if len(pipe) > 1 and not pipefail and not uses_pipestatus:
+                      for st in pipe[:-1]:
+                          r = runner_of(st.argv)
+                          if r:
+                              self.add(
+                                  "SM101", unit, base + st.line,
+                                  "`%s` sends its output through `%s`. The shell reports the status of `%s`, so a failure of `%s` never fails this check."
+                                  % (short(st.raw(), 50), short(last.raw(), 30), (strip_prefix(last.argv) or ["the last command"])[0], r),
+                                  ("Add `set -o pipefail` as the first line of the %s, so the pipeline fails when `%s` fails." % ("script" if kind == "script" else "`-c` string", r))
+                                  if kind != "file" else
+                                  ("Add `set -eo pipefail` just below the first line of this file, so the pipeline fails when `%s` fails. Use `#!/bin/bash` if the file runs with sh." % r),
+                                  tool=r,
+                              )
+                              break
+                  # SM404: download piped into an interpreter
+                  if len(pipe) > 1:
+                      for a, b in zip(pipe, pipe[1:]):
+                          pa = strip_prefix(a.argv)
+                          pb = strip_prefix(b.argv)
+                          if pa and pb and pa[0] in ("curl", "wget") and pb[0].rsplit("/", 1)[-1] in ("sh", "bash", "zsh", "ash", "python", "python3", "node", "perl", "ruby"):
+                              self.add(
+                                  "SM404", unit, base + a.line,
+                                  "`%s | %s` runs whatever the server returns at run time, with this check's network access and credentials." % (short(a.raw(), 45), pb[0]),
+                                  "Install the tool from a Wolfi package in `packages`. If there is none, download a pinned version and compare its SHA-256 before running it.",
+                              )
+                  for st in pipe:
+                      for w in st.words:
+                          prog0 = (strip_prefix(st.argv) or [""])[0]
+                          if re.search(r"<\(\s*(curl|wget)\b", w.raw) or (re.search(r"\$\(\s*(curl|wget)\b", w.raw) and prog0 in ("sh", "bash", "eval")):
+                              self.add(
+                                  "SM404", unit, base + st.line,
+                                  "`%s` runs a script downloaded at run time, with this check's network access and credentials." % short(st.raw(), 60),
+                                  "Install the tool from a Wolfi package in `packages`. If there is none, download a pinned version and compare its SHA-256 before running it.",
+                              )
+                              break
+                  # and-or list: what follows the pipeline
+                  nxt_sep = last.sep
+                  if nxt_sep == "||" and j + 1 < n:
+                      alt = cmds[j + 1]
+                      alt_argv = strip_prefix(alt.argv)
+                      branch = self.or_branch(cmds, j + 1)
+                      fails = any(self.is_failure_exit(strip_prefix(b.argv)) for b in branch)
+                      swallow = not fails and (
+                          alt_argv in (["true"], [":"], ["exit", "0"], ["return", "0"], ["exit"])
+                          or (alt_argv[:1] in (["echo"], ["printf"]) and alt.sep not in ("&&", "||", "|"))
+                      )
+                      if swallow and alt.sep != "&&":
+                          r = None
+                          for st in pipe:
+                              r = r or runner_of(st.argv)
+                          # "collect, then decide": the tool writes a report and a later
+                          # command reads it to set the result, so `|| true` is on purpose.
+                          after = " ".join(x.raw() for x in cmds[j + 1 + len(branch):])
+                          saved = [o for st in pipe for o in output_paths(st)]
+                          if any(o in after for o in saved):
+                              r = None
+                          if r and not c.in_condition:
+                              level = "warning" if unit.advisory else None
+                              self.add(
+                                  "SM102", unit, base + c.line,
+                                  "`%s || %s` turns every failure of `%s` into a pass." % (short(c.raw(), 45), short(alt.raw(), 25), r),
+                                  "Remove `|| %s`. To report problems without blocking the merge, set `advisory: true` on the check instead." % short(alt.raw(), 25),
+                                  level=level, tool=r,
+                              )
+                  # SM103: errexit off and a runner whose status is dropped
+                  if not errexit and nxt_sep in (";", "\n", "") and not c.in_condition:
+                      r = None
+                      for st in pipe:
+                          r = r or runner_of(st.argv)
+                      later = [x for x in cmds[j + 1:] if x.argv and x.argv[0] not in KEYWORDS_ALONE]
+                      uses_status = any("$?" in w.raw for x in cmds[j + 1:j + 3] for w in x.words)
+                      if r and later and not uses_status:
+                          if kind == "cmd":
+                              msg = "`sh -c` runs without `-e`, so when `%s` fails the shell carries on and the check reports the status of the last command." % r
+                              fix = "Add `-e` to the shell flags, as in `[sh, -ec, \"...\"]`, or join the commands with `&&`."
+                          elif kind == "file":
+                              msg = "This script does not set `-e`, so when `%s` fails it carries on and %s gets the status of the last command." % (r, unit.label)
+                              fix = "Add `set -e` just below the first line of this file, or join the commands with `&&`."
+                          else:
+                              msg = "`set +e` is in effect, so when `%s` fails the script carries on and the check reports the status of the last command." % r
+                              fix = "Remove `set +e`, or save the status with `status=$?` after `%s` and `exit \"$status\"` at the end." % r
+                          self.add("SM103", unit, base + c.line, msg, fix, tool=r)
+                  # SM104: status lost in a command substitution
+                  prog = (strip_prefix(argv) or [""])[0]
+                  if prog in ("echo", "printf", "export", "local", "readonly", "declare", "typeset"):
+                      for w in c.words[1:]:
+                          m = re.search(r"\$\(\s*([^)]*)", w.raw)
+                          if m:
+                              inner = m.group(1).split()
+                              r = runner_of(inner)
+                              if r:
+                                  self.add(
+                                      "SM104", unit, line,
+                                      "`%s` reports the status of `%s`, not of `%s` inside `$(...)`, so a failure of `%s` is lost." % (short(c.raw(), 50), prog, r, r),
+                                      self.subst_fix(prog, c, m.group(1)),
+                                      tool=r,
+                                  )
+                                  break
+                  # SM501: background process that keeps the log open
+                  if c.sep == "&" and argv and not c.in_condition and prog not in ("sleep", "wait"):
+                      if not (has_redirect(c, 1) and has_redirect(c, 2)):
+                          self.add(
+                              "SM501", unit, line,
+                              "`%s &` keeps the check's output open, so the step waits for it and can run until the check times out." % short(c.raw(), 50),
+                              "Redirect both outputs, as in `%s > server.log 2>&1 &`. You can also start it as a service." % short(c.raw(), 40),
+                          )
+                  k = j + 1
+
+          # -- when ----------------------------------------------------------------
+
+          @staticmethod
+          def or_branch(cmds, start):
+              """Commands that run after `||`: a { } group or the rest of that line."""
+              first = cmds[start]
+              out = []
+              if first.words and first.words[0].raw == "{":
+                  depth = 0
+                  for c in cmds[start:]:
+                      out.append(c)
+                      depth += sum(1 for w in c.words if w.raw == "{") - sum(1 for w in c.words if w.raw == "}")
+                      if depth <= 0:
+                          break
+                  return out
+              for c in cmds[start:]:
+                  if c.line != first.line:
+                      break
+                  out.append(c)
+              return out
+
+          @staticmethod
+          def is_failure_exit(argv):
+              if not argv:
+                  return False
+              if argv[0] == "false":
+                  return True
+              if argv[0] in ("exit", "return") and len(argv) > 1:
+                  return argv[1] != "0"
+              return False
+
+          @staticmethod
+          def subst_fix(prog, cmd, inner):
+              inner = short(inner, 40)
+              if prog in ("export", "local", "readonly", "declare", "typeset"):
+                  name = "VALUE"
+                  for w in cmd.words[1:]:
+                      m = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)=", w.text)
+                      if m:
+                          name = m.group(1)
+                          break
+                  return "Assign on its own line, `%s=$(%s)`, then run `%s %s`." % (name, inner, prog, name)
+              return "Run `out=$(%s)` on its own line, then `%s \"$out\"`." % (inner, prog)
+
+          def lint_when(self, unit):
+              whens = []
+              node = unit.node
+              if isinstance(node.get("when"), dict):
+                  whens.append((node["when"], node, "when"))
+              fe = node.get("foreach")
+              if isinstance(fe, list):
+                  for entry in fe:
+                      if isinstance(entry, dict) and isinstance(entry.get("when"), dict):
+                          whens.append((entry["when"], entry, "foreach %s" % entry.get("name", "")))
+              for when, holder, where in whens:
+                  changed = when.get("changed")
+                  if isinstance(changed, list) and changed:
+                      nofile = []
+                      syntax = 0
+                      for idx, pat in enumerate(changed):
+                          pat = str(pat)
+                          pline = seq_line(changed, idx, key_line(when, "changed"))
+                          prob = pattern_problem(pat)
+                          rx = compile_changed(pat)
+                          if prob:
+                              syntax += 1
+                              why, better = prob
+                              self.add(
+                                  "SM201", unit, pline,
+                                  "The pattern `%s` %s." % (pat, why),
+                                  ("Write it as `%s`." % better) if better else "List each path you mean as its own pattern.",
+                              )
+                              continue
+                          if rx is not None and not any(rx.match(f) for f in self.repo.files):
+                              nofile.append((pat, pline))
+                      # A pattern that starts with a wildcard, such as **/*.py, is how a
+                      # portable check says "files of this kind". Matching nothing then just
+                      # means there is nothing to look at. Only a named path can be stale.
+                      generic = [p for p, _ in nofile if not is_path_pattern(p)]
+                      nofile = [(p, l) for p, l in nofile if is_path_pattern(p)]
+                      if generic:
+                          pass
+                      elif syntax + len(nofile) == len(changed):
+                          hint = self.suggest_pattern([p for p, _ in nofile])
+                          self.add(
+                              "SM202", unit, key_line(when, "changed"),
+                              "None of the `when.changed` patterns of %s can match a file in this repository%s, so the check never runs and never fails."
+                              % (unit.label, (" (no file matches %s)" % ", ".join("`%s`" % p for p, _ in nofile)) if nofile else ""),
+                              "Point the patterns at paths that exist%s. To run the check on every pull request, remove `when`." % hint,
+                              level="warning" if unit.advisory else None,
+                          )
+                      else:
+                          for pat, pline in nofile:
+                              self.add(
+                                  "SM203", unit, pline,
+                                  "No file in the repository matches `%s`, so this pattern never starts the check." % pat,
+                                  "Fix the path%s. A renamed folder is the usual cause. If the path is gone for good, remove the pattern." % self.suggest_pattern([pat]),
+                              )
+                  expr = when.get("expr")
+                  if isinstance(expr, str):
+                      eline = key_line(when, "expr")
+                      for neg, inner in re.findall(r"(!?)\s*changed\(\s*\[([^\]]*)\]", expr):
+                          pats = re.findall(r"[\"']([^\"']+)[\"']", inner)
+                          if neg:
+                              continue
+                          for pat in pats:
+                              prob = pattern_problem(pat)
+                              if prob:
+                                  self.add("SM201", unit, eline, "The pattern `%s` in `changed()` %s." % (pat, prob[0]),
+                                           ("Write it as `%s`." % prob[1]) if prob[1] else "List each path you mean as its own pattern.")
+                              else:
+                                  rx = compile_changed(pat)
+                                  if rx is not None and is_path_pattern(pat) and not any(rx.match(f) for f in self.repo.files):
+                                      self.add("SM203", unit, eline, "No file in the repository matches `%s` in `changed()`." % pat,
+                                               "Fix the path. A renamed folder is the usual cause. If the path is gone for good, remove the pattern.")
+                      fields = sorted(set(re.findall(r"context\.github\.pull_request\.(title|body|labels|head_ref|base_ref)\b", expr)))
+                      if fields and not unit.advisory and unit.kind == "check":
+                          security = bool(SECURITY_WORDS.search(unit.label))
+                          self.add(
+                              "SM301", unit, eline,
+                              "Whether %s runs depends on %s, which the pull request's author%s controls, so the author can skip this blocking check."
+                              % (unit.label, ", ".join("`" + f + "`" for f in fields), " (or anyone who can label it)" if "labels" in fields else ""),
+                              "Remove the condition or make the check advisory. If you need an opt-out, base it on `changed()` paths instead of text the author writes.",
+                              level="error" if security else None,
+                          )
+
+          # -- workdir -------------------------------------------------------------
+
+          def lint_workdir(self, unit):
+              node = unit.node
+              inputs = set()
+              if isinstance(node.get("inputs"), list):
+                  for inp in node["inputs"]:
+                      if isinstance(inp, dict) and inp.get("path"):
+                          inputs.add(str(inp["path"]).strip("/"))
+              outputs = set()
+              if isinstance(node.get("outputs"), dict):
+                  for out in node["outputs"].values():
+                      if isinstance(out, dict) and out.get("path"):
+                          outputs.add(str(out["path"]).strip("/"))
+              places = []
+              if node.get("workdir"):
+                  places.append((node["workdir"], key_line(node, "workdir"), ""))
+              steps = node.get("steps")
+              earlier = ""
+              if isinstance(steps, list):
+                  for st in steps:
+                      if isinstance(st, dict):
+                          if st.get("workdir"):
+                              places.append((st["workdir"], key_line(st, "workdir"), earlier))
+                          earlier += " " + str(st.get("script", "")) + " " + str(st.get("cmd", ""))
+              fe = node.get("foreach")
+              if isinstance(fe, list):
+                  for entry in fe:
+                      if isinstance(entry, dict) and entry.get("workdir"):
+                          places.append((entry["workdir"], key_line(entry, "workdir"), ""))
+              for wd, line, before in places:
+                  wd = str(wd)
+                  if "$" in wd:
+                      continue
+                  norm = wd.strip()
+                  if norm.startswith("./"):
+                      norm = norm[2:]
+                  norm = norm.strip("/")
+                  if norm == ".":
+                      norm = ""
+                  if not norm:
+                      continue
+                  if norm in self.repo.dirs or any(norm == p or norm.startswith(p + "/") for p in inputs | outputs):
+                      continue
+                  if os.path.basename(norm) and os.path.basename(norm) in before:
+                      continue
+                  self.add(
+                      "SM204", unit, line,
+                      "`workdir: %s` is not a folder in this repository. Checks creates it empty and runs there, so the commands find nothing to test and can pass." % wd,
+                      "Use the path of an existing folder%s." % self.suggest_dir(norm),
+                  )
+
+          def suggest_pattern(self, pats):
+              import difflib
+              for pat in pats:
+                  head = pat.split("*")[0].strip("/")
+                  if not head:
+                      continue
+                  close = difflib.get_close_matches(head, sorted(self.repo.dirs), n=1, cutoff=0.6)
+                  if close:
+                      return ", such as `%s`" % pat.replace(head, close[0], 1)
+              return ""
+
+          def suggest_dir(self, norm):
+              import difflib
+              close = difflib.get_close_matches(norm, sorted(self.repo.dirs), n=1, cutoff=0.6)
+              return (", such as `%s`" % close[0]) if close else ""
+
+          # -- network -------------------------------------------------------------
+
+          SHARED = (
+              "githubusercontent.com", "github.io", "amazonaws.com", "s3.amazonaws.com", "cloudfront.net", "blob.core.windows.net",
+              "azurewebsites.net", "web.core.windows.net", "googleapis.com", "appspot.com", "web.app", "firebaseapp.com", "vercel.app",
+              "netlify.app", "pages.dev", "workers.dev", "r2.dev", "r2.cloudflarestorage.com", "herokuapp.com", "ngrok.io",
+              "ngrok-free.app", "ngrok.app", "trycloudflare.com", "fly.dev", "onrender.com", "glitch.me", "repl.co", "supabase.co",
+              "loca.lt", "serveo.net", "pipedream.net", "requestcatcher.com",
+          )
+
+          def lint_network(self, unit):
+              targets = []
+              node = unit.node
+              if isinstance(node.get("network"), dict):
+                  targets.append(node["network"])
+              fe = node.get("foreach")
+              if isinstance(fe, list):
+                  for entry in fe:
+                      if isinstance(entry, dict) and isinstance(entry.get("network"), dict):
+                          targets.append(entry["network"])
+              ident = node.get("identity")
+              for net in targets:
+                  eg = net.get("egress")
+                  if not isinstance(eg, list):
+                      continue
+                  for idx, host in enumerate(eg):
+                      host = str(host).strip().lower()
+                      line = seq_line(eg, idx, key_line(net, "egress"))
+                      hostname = host.rsplit(":", 1)[0] if re.search(r":\d+$", host) else host
+                      if hostname in ("*", "0.0.0.0/0") or hostname.endswith("/0"):
+                          extra = " It also holds the `%s` identity, so that access can leave with it." % ident if ident else ""
+                          self.add(
+                              "SM401", unit, line,
+                              "`%s` lets the code in every pull request send data to any host on the internet.%s" % (host, extra),
+                              "List only the hosts %s needs. The run's Details page and `chainctl checks egress` show which hosts it tried to reach." % unit.label,
+                          )
+                          continue
+                      if hostname.startswith("*."):
+                          dom = hostname[2:]
+                          if dom in self.SHARED:
+                              self.add(
+                                  "SM402", unit, line,
+                                  "`%s` matches every site under %s. Anyone can create a site there, so the check can also reach hosts that an attacker runs." % (host, dom),
+                                  "List the exact hosts instead, such as `%s`." % self.example_host(dom),
+                              )
+
+          @staticmethod
+          def example_host(dom):
+              return {
+                  "githubusercontent.com": "raw.githubusercontent.com",
+                  "amazonaws.com": "sts.us-east-1.amazonaws.com",
+                  "s3.amazonaws.com": "my-bucket.s3.amazonaws.com",
+                  "googleapis.com": "storage.googleapis.com",
+                  "blob.core.windows.net": "myaccount.blob.core.windows.net",
+              }.get(dom, "the-one-you-use." + dom)
+
+          # -- inputs --------------------------------------------------------------
+
+          def lint_inputs(self, unit):
+              inputs = unit.node.get("inputs")
+              if not isinstance(inputs, list):
+                  return
+              for idx, inp in enumerate(inputs):
+                  if not isinstance(inp, dict) or not isinstance(inp.get("git"), dict):
+                      continue
+                  git = inp["git"]
+                  ref = str(git.get("ref", "")).strip()
+                  line = key_line(git, "ref", seq_line(inputs, idx))
+                  if not re.match(r"^[0-9a-f]{40}$", ref):
+                      what = "`ref: %s`" % ref if ref else "no `ref`, so it follows the default branch"
+                      self.add(
+                          "SM403", unit, line,
+                          "The git input from %s uses %s. Checks resolves it when each run starts, so anyone who can push there changes what runs here." % (git.get("repo", "another repository"), what),
+                          "Pin `ref` to a full 40-character commit SHA. Update it on purpose when you want the new version.",
+                      )
+
+          # -- pull request text in shell ----------------------------------------
+
+          def lint_vars_injection(self, unit):
+              node = unit.node
+              tainted = {}
+              holders = [node]
+              fe = node.get("foreach")
+              if isinstance(fe, list):
+                  holders += [e for e in fe if isinstance(e, dict)]
+              for h in holders:
+                  vs = h.get("vars")
+                  if not isinstance(vs, dict):
+                      continue
+                  for k, v in vs.items():
+                      if isinstance(v, str) and re.search(r"context\.github\.pull_request\.(title|body|head_ref|base_ref|labels|head_repository)", v):
+                          tainted[str(k)] = key_line(vs, k)
+              if not tainted:
+                  return
+              for text, base, errexit, pipefail, kind, holder in self.scripts_of(unit):
+                  for c in tokenize(text):
+                      words = strip_prefix(c.argv)
+                      for name, vline in tainted.items():
+                          ref = re.compile(r"\$\{?%s\b" % re.escape(name))
+                          hit_words = [w for w in c.words if ref.search(w.raw)]
+                          if not hit_words:
+                              continue
+                          if words and words[0] == "eval":
+                              why = "`eval` runs it as shell code"
+                          elif words and words[0].rsplit("/", 1)[-1] in ("sh", "bash", "zsh", "python", "python3", "node", "perl", "ruby") and ("-c" in words or "-e" in words[1:2]):
+                              why = "it is pasted into code that `%s` runs" % words[0]
+                          elif any(not w.quoted and w.raw.startswith("$") for w in hit_words):
+                              why = None
+                              self.add(
+                                  "SM302", unit, base + c.line,
+                                  "`$%s` comes from the pull request's text and is used without quotes, so the author's spaces and `*` characters split it and expand file names." % name,
+                                  "Write it in double quotes: `\"$%s\"`." % name,
+                                  level="warning",
+                              )
+                              continue
+                          else:
+                              continue
+                          self.add(
+                              "SM302", unit, base + c.line,
+                              "`$%s` holds text that the pull request's author writes. Here %s, so the author can run any command in this check." % (name, why),
+                              "Pass it as data instead: read `\"$%s\"` in double quotes as an argument, never as code." % name,
+                          )
+
+          # -- identities ----------------------------------------------------------
+
+          def lint_identities(self):
+              doc = self.cfg.identities
+              rel = self.cfg.identities_file
+              if not isinstance(doc, dict):
+                  return
+              idents = doc.get("identities")
+              trust = doc.get("trust")
+              if isinstance(trust, dict) and isinstance(trust.get("groups"), dict):
+                  for gname, g in trust["groups"].items():
+                      gh = g.get("github") if isinstance(g, dict) else None
+                      if not isinstance(gh, dict):
+                          continue
+                      for kind in ("user", "app"):
+                          v = gh.get(kind)
+                          if isinstance(v, list):
+                              self.add(
+                                  "SM305", rel, key_line(gh, kind),
+                                  "The `%s` group trusts GitHub logins without their numeric IDs, so Checks trusts whoever holds each login when it decides." % gname,
+                                  "Map each login to its ID, as in `%s: {octocat: 583231}`. Find an ID with `gh api /users/LOGIN --jq .id`." % kind,
+                              )
+              if not isinstance(idents, dict):
+                  return
+              for name, ident in idents.items():
+                  if not isinstance(ident, dict):
+                      continue
+                  line = key_line(idents, name)
+                  providers = [p for p in ("gcp", "aws", "azure", "chainguard", "github") if p in ident]
+                  allow = ident.get("allow") if isinstance(ident.get("allow"), list) else []
+                  pre = [a for a in allow if isinstance(a, dict) and a.get("run") == "presubmit"]
+                  approval = str(ident.get("approval", "")).lower() == "required"
+                  ring = ident.get("ring")
+                  open_ring = trust is None or str(ring) == "0"
+                  cred = [p for p in providers if p != "github"]
+                  if pre and cred and "github" not in providers and not approval and open_ring:
+                      branches = ", ".join(sorted(set(str(a.get("target_ref", "?")).replace("refs/heads/", "") for a in pre)))
+                      why = "has `ring: 0`" if trust is not None else "has no `trust` section"
+                      self.add(
+                          "SM303", rel, line,
+                          "`%s` gives %s credentials to every open pull request into %s, including drafts and pull requests from forks, because the file %s."
+                          % (name, "/".join(p.upper() if p != "chainguard" else "Chainguard" for p in cred), branches, why),
+                          "Add a `trust` section and give `%s` a ring such as `1.trusted`. Other ways out: set `approval: required` or allow it only for `postsubmit`." % name,
+                      )
+                  checks = ident.get("checks")
+                  if pre and isinstance(checks, list):
+                      for idx, sel in enumerate(checks):
+                          sel = str(sel)
+                          parts = sel.split(".checks.")
+                          if "*" in sel and len(parts) == 2 and (parts[0] == "*" or parts[1] == "*"):
+                              self.add(
+                                  "SM304", rel, seq_line(checks, idx, line),
+                                  "The selector `%s` lets a pull request add a new check that matches it and run its own commands with the `%s` identity." % (sel, name),
+                                  "Name each check that needs `%s`, as in `ci.checks.integration`." % name,
+                              )
+                  blob = " ".join([str(name), str(ident.get("description", "")), json.dumps(ident.get("aws", {})), json.dumps(ident.get("chainguard", {}))])
+                  if pre and cred and re.search(r"deploy|prod\b|production|publish|release|push|admin|write", blob, re.I):
+                      self.add(
+                          "SM306", rel, line,
+                          "`%s` looks like it can deploy or write. Pull requests can get it too." % name,
+                          "Give deploy access its own identity with only `postsubmit` entries in `allow`. Keep pull request identities read-only.",
+                      )
+
+          # -- ignores -------------------------------------------------------------
+
+          IGNORE_RE = re.compile(r"stalemate:\s*ignore\b\s*([A-Za-z0-9_, ]*)")
+
+          def apply_ignores(self):
+              for f in self.findings:
+                  lines = self.cfg.raw.get(f.file, [])
+                  for ln in (f.line, f.line - 1):
+                      if 1 <= ln <= len(lines):
+                          m = self.IGNORE_RE.search(lines[ln - 1])
+                          if m:
+                              ids = [x for x in re.split(r"[\s,]+", m.group(1).strip()) if x]
+                              if not ids or "all" in ids or f.rule in ids:
+                                  f.ignored = True
+
+
+      # ---------------------------------------------------------------------------
+      # The sabotage test
+      #
+      # Reading a script can miss things, so Stalemate also runs each check. It runs
+      # the check once with every test tool replaced by a stand-in that succeeds,
+      # and records which tools the check called, including tools called from script
+      # files. Then it runs the check once more for each of those tools, with that
+      # one tool made to fail. A check that still passes cannot catch a failure of
+      # that tool.
+      #
+      # The runs happen in a scratch copy of the repository, with no network and no
+      # credentials. Inside Chainguard Checks they are on by default. On your own
+      # machine they run only with --prove.
+
+      MARKER = "STALEMATE-SABOTAGE-7F3A"
+      FAIL_TEXT = (
+          "--- FAIL: TestStalemateSabotage (0.00s)\n"
+          "FAIL\n"
+          "Error: 1 failed, 1 error. " + MARKER + ": Stalemate made this tool fail on purpose.\n"
+      )
+      BUILTINS = {
+          "cd", "echo", "printf", "test", "[", "[[", "export", "set", "unset", "local", "read", "exit", "return",
+          "true", "false", ":", ".", "source", "eval", "exec", "shift", "trap", "wait", "command", "type", "alias",
+          "umask", "ulimit", "getopts", "break", "continue", "pwd", "kill", "times", "readonly", "declare",
+          "typeset", "let", "hash", "jobs", "fg", "bg", "builtin", "pushd", "popd", "shopt", "mapfile", "case",
+          "esac", "for", "in", "select", "function", "time", "coproc",
+      }
+      PASSTHROUGH = {"sudo", "doas"}
+      SHELLS = {"sh", "bash", "ash", "dash", "zsh", "busybox"}
+
+      SHIM = r"""#!/bin/sh
+      k=__KEY__
+      kind=__KIND__
+      __CASE__
+      r=0
+      if [ ! -t 0 ]; then
+        if cat 2>/dev/null | grep -qF __MARKER__; then r=1; fi
+      fi
+      for a in "$@"; do
+        case "$a" in *=*) a="${a#*=}" ;; esac
+        if [ -f "$a" ] && grep -qF __MARKER__ "$a" 2>/dev/null; then r=1; fi
+      done
+      printf '%s\t%s\t%s\n' "$k" "$kind" "$r" >> "$STALEMATE_LOG"
+      if [ "$kind" = runner ] && [ "$k" = "$STALEMATE_TARGET" ]; then
+        printf '%s' "$STALEMATE_FAIL_TEXT"
+        printf '%s' "$STALEMATE_FAIL_TEXT" >&2
+        exit 1
+      fi
+      exit 0
+      """
+
+      PASS_SHIM = r"""#!/bin/sh
+      while [ $# -gt 0 ]; do case "$1" in -*) shift ;; *) break ;; esac; done
+      exec "$@"
+      """
+
+
+      def sh_quote(s):
+          return "'" + s.replace("'", "'\\''") + "'"
+
+
+      class Trial:
+          def __init__(self):
+              self.code = 0
+              self.timed_out = False
+              self.log = []  # (key, kind, read_marker)
+              self.tail = ""
+              self.missing = []
+
+          def ran(self, key):
+              return any(k == key for k, _, _ in self.log)
+
+
+      class Prover:
+          def __init__(self, linter, budget=None, trial_timeout=None):
+              self.linter = linter
+              self.repo = linter.repo
+              self.budget = float(budget or os.environ.get("STALEMATE_PROVE_BUDGET", 240))
+              self.trial_timeout = float(trial_timeout or os.environ.get("STALEMATE_TRIAL_TIMEOUT", 20))
+              self.results = []  # dicts: check, tool, result, detail
+              self.skipped = []  # (check, reason)
+              self.trials = 0
+              self.seconds = 0.0
+              self.real_path = os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin")
+              self.base_rev = None
+              if not os.environ.get("CHAINGUARD_BASE_REVISION"):
+                  # Outside Checks, compare against the parent commit, as a pull request would.
+                  r = subprocess.run(["git", "-c", "safe.directory=*", "-C", self.repo.root, "rev-parse", "--verify", "-q", "HEAD^1"],
+                                     capture_output=True, text=True)
+                  self.base_rev = r.stdout.strip() or None
+
+          # -- setup ---------------------------------------------------------------
+
+          def run(self):
+              import tempfile
+              import time
+              start = time.time()
+              units = []
+              for u in self.linter.cfg.units:
+                  if u.kind != "check":
+                      continue
+                  why = self.untestable(u)
+                  if why:
+                      if why != "self":
+                          self.skipped.append((u.label, why))
+                      continue
+                  units.append(u)
+              if not units:
+                  return
+              self.tmp = tempfile.mkdtemp(prefix="stalemate-")
+              self.wt = os.path.join(self.tmp, "repo")
+              self.shims = os.path.join(self.tmp, "bin")
+              self.worktree = False
+              try:
+                  self.make_copy()
+                  self.make_shims(units)
+                  for u in units:
+                      if time.time() - start > self.budget:
+                          self.skipped.append((u.label, "the time limit for the sabotage test ran out"))
+                          continue
+                      self.prove_unit(u, start)
+              finally:
+                  self.cleanup()
+                  self.seconds = time.time() - start
+
+          def untestable(self, u):
+              node = u.node
+              texts = [str(node.get("script", "")), str(node.get("cmd", ""))]
+              for st in node.get("steps") or []:
+                  if isinstance(st, dict):
+                      texts += [str(st.get("script", "")), str(st.get("cmd", ""))]
+              if any(MARKER in t for t in texts):
+                  return "self"
+              if isinstance(u.env, dict) and u.env.get("image"):
+                  return "it runs in a container image, which the sabotage test does not start"
+              if not self.items(u):
+                  return "its commands are not shell commands, so the sabotage test cannot swap its tools"
+              return None
+
+          def make_copy(self):
+              r = subprocess.run(
+                  ["git", "-c", "safe.directory=*", "-c", "core.hooksPath=/dev/null", "-C", self.repo.root,
+                   "worktree", "add", "--detach", "--quiet", self.wt, "HEAD"],
+                  capture_output=True, timeout=300,
+              )
+              if r.returncode == 0:
+                  self.worktree = True
+                  return
+              self.copy_files()
+
+          def copy_files(self):
+              shutil.rmtree(self.wt, ignore_errors=True)
+              os.makedirs(self.wt)
+              for rel in self.repo.files:
+                  src = os.path.join(self.repo.root, rel)
+                  dst = os.path.join(self.wt, rel)
+                  if not os.path.isfile(src):
+                      continue
+                  os.makedirs(os.path.dirname(dst), exist_ok=True)
+                  shutil.copy2(src, dst)
+
+          def reset_copy(self):
+              if self.worktree:
+                  g = ["git", "-c", "safe.directory=*", "-C", self.wt]
+                  a = subprocess.run(g + ["reset", "--hard", "--quiet", "HEAD"], capture_output=True, timeout=300)
+                  b = subprocess.run(g + ["clean", "-fdxq"], capture_output=True, timeout=300)
+                  if a.returncode == 0 and b.returncode == 0:
+                      return
+              self.copy_files()
+
+          def cleanup(self):
+              if getattr(self, "worktree", False):
+                  subprocess.run(["git", "-c", "safe.directory=*", "-C", self.repo.root, "worktree", "remove", "--force", self.wt],
+                                 capture_output=True, timeout=300)
+                  subprocess.run(["git", "-c", "safe.directory=*", "-C", self.repo.root, "worktree", "prune"],
+                                 capture_output=True, timeout=300)
+              if getattr(self, "tmp", None):
+                  shutil.rmtree(self.tmp, ignore_errors=True)
+
+          # -- commands of a check -------------------------------------------------
+
+          def items(self, u):
+              """The commands a check runs, as (argv builder, holder) pairs in order."""
+              node = u.node
+              holders = []
+              steps = node.get("steps")
+              if isinstance(steps, list) and steps:
+                  holders = [st for st in steps if isinstance(st, dict)]
+              else:
+                  holders = [node]
+              out = []
+              for h in holders:
+                  if isinstance(h.get("script"), str):
+                      sh = str(h.get("shell") or node.get("shell") or "sh").split()[0].rsplit("/", 1)[-1]
+                      sh = re.sub(r"-[\d.]+$", "", sh)
+                      if sh not in SHELLS:
+                          return []
+                      if sh in ("sh", "busybox"):
+                          # Checks runs scripts with BusyBox sh. Use it too when it is installed.
+                          argv = ["busybox", "sh"] if shutil.which("busybox", path=self.real_path) else ["sh"]
+                      else:
+                          argv = [sh]
+                      out.append((argv + ["-e", "-c", h["script"]], h))
+                  elif "cmd" in h:
+                      v = h["cmd"]
+                      try:
+                          argv = [str(x) for x in v] if isinstance(v, list) else shlex.split(str(v))
+                      except ValueError:
+                          return []
+                      if not argv:
+                          return []
+                      out.append((argv, h))
+                  else:
+                      return []
+              return out
+
+          def names_in(self, u):
+              """Program names a check calls and the script files it runs."""
+              names = set()
+              texts = []
+              for argv, h in self.items(u):
+                  if argv[0] in SHELLS and "-c" in argv and argv.index("-c") + 1 < len(argv):
+                      texts.append(argv[argv.index("-c") + 1])
+                      continue
+                  words = strip_prefix(argv)
+                  if words:
+                      names.add(words[0])
+              files = []
+              for rel, body in self.linter.script_files(u):
+                  files.append(rel)
+                  texts.append(body)
+              for text in texts:
+                  for c in tokenize(text):
+                      words = strip_prefix(c.argv)
+                      if words:
+                          names.add(words[0])
+              return names, set(files)
+
+          def make_shims(self, units):
+              import shutil as _sh
+              os.makedirs(self.shims, exist_ok=True)
+              wanted = set(RUNNERS)
+              wanted |= {"python3", "python3.11", "python3.12", "python3.13", "python3.14", "pip3"}
+              standins = set()
+              for u in units:
+                  names, _ = self.names_in(u)
+                  for n in names:
+                      if not n or "/" in n or "$" in n or "=" in n or n.startswith("-") or n in BUILTINS:
+                          continue
+                      if n in KEYWORDS_PREFIX or n in KEYWORDS_ALONE or n in SHELLS or not re.match(r"^[A-Za-z0-9_.+-]+$", n):
+                          continue
+                      if n in wanted:
+                          continue
+                      if _sh.which(n, path=self.real_path) is None:
+                          standins.add(n)
+              for n in sorted(wanted | standins):
+                  path = os.path.join(self.shims, n)
+                  if n in PASSTHROUGH and n in standins:
+                      body = PASS_SHIM
+                  else:
+                      body = self.shim_body(n)
+                  with open(path, "w") as fh:
+                      fh.write(body)
+                  os.chmod(path, 0o755)
+
+          @staticmethod
+          def shim_body(name):
+              key = "python" if re.match(r"^python3?(\.\d+)?$", name) else name
+              base = key
+              subs = RUNNERS.get(base, "none") if base in RUNNERS else "none"
+              if subs == "none":
+                  kind, case = "standin", ""
+              elif subs is ANY:
+                  kind = "runner"
+                  case = 'case "$1" in --version|-v|-V|version|--help|-h) kind=standin ;; esac'
+              else:
+                  kind = "standin"
+                  alts = "|".join(sorted(subs))
+                  case = 'case "$1" in %s) k="%s $1"; kind=runner ;; esac' % (alts, base)
+              return (SHIM.replace("__KEY__", sh_quote(key)).replace("__KIND__", kind)
+                      .replace("__CASE__", case).replace("__MARKER__", MARKER))
+
+          # -- running -------------------------------------------------------------
+
+          def env_for(self, u, holder, log, target):
+              env = {
+                  "PATH": self.shims + ":" + self.real_path,
+                  "HOME": os.path.join(self.tmp, "home"),
+                  "USER": "root", "LOGNAME": "root",
+                  "TERM": "xterm-256color", "CI": "true",
+                  "STALEMATE_LOG": log,
+                  "STALEMATE_TARGET": target or "",
+                  "STALEMATE_FAIL_TEXT": FAIL_TEXT,
+              }
+              for k in ("SSL_CERT_FILE", "CHAINGUARD_BASE_REVISION", "LANG", "TMPDIR"):
+                  if os.environ.get(k):
+                      env[k] = os.environ[k]
+              if "CHAINGUARD_BASE_REVISION" not in env and self.base_rev:
+                  env["CHAINGUARD_BASE_REVISION"] = self.base_rev
+              layers = [u.env.get("vars") if isinstance(u.env, dict) else None, u.node.get("vars")]
+              fe = u.node.get("foreach")
+              if isinstance(fe, list) and fe and isinstance(fe[0], dict):
+                  layers.append(fe[0].get("vars"))
+              if holder is not u.node:
+                  layers.append(holder.get("vars"))
+              for layer in layers:
+                  if isinstance(layer, dict):
+                      for k, v in layer.items():
+                          v = "" if v is None else str(v)
+                          if "${{" in v:
+                              v = "stalemate sample text"
+                          env[str(k)] = v
+              return env
+
+          def workdir_for(self, u, holder):
+              wd = holder.get("workdir") if holder is not u.node else None
+              if not wd:
+                  wd = u.node.get("workdir")
+                  fe = u.node.get("foreach")
+                  if isinstance(fe, list) and fe and isinstance(fe[0], dict) and fe[0].get("workdir"):
+                      wd = fe[0]["workdir"]
+              path = os.path.normpath(os.path.join(self.wt, str(wd or ".")))
+              if not path.startswith(self.wt):
+                  path = self.wt
+              os.makedirs(path, exist_ok=True)
+              return path
+
+          def trial(self, u, target=None):
+              import signal
+              self.trials += 1
+              t = Trial()
+              self.reset_copy()
+              home = os.path.join(self.tmp, "home")
+              shutil.rmtree(home, ignore_errors=True)
+              os.makedirs(home)
+              log = os.path.join(self.tmp, "trial.log")
+              out = os.path.join(self.tmp, "trial.out")
+              open(log, "w").close()
+              if target and target.startswith("file:"):
+                  path = os.path.join(self.wt, target[5:])
+                  mode = os.stat(path).st_mode if os.path.exists(path) else 0o755
+                  with open(path, "w") as fh:
+                      fh.write("#!/bin/sh\nprintf '%s\\t%s\\t0\\n' " + sh_quote(target) + " runner >> \"$STALEMATE_LOG\"\n"
+                               "printf '%s' \"$STALEMATE_FAIL_TEXT\"\nprintf '%s' \"$STALEMATE_FAIL_TEXT\" >&2\nexit 1\n")
+                  os.chmod(path, mode | 0o755)
+              for argv, holder in self.items(u):
+                  env = self.env_for(u, holder, log, target)
+                  cwd = self.workdir_for(u, holder)
+                  with open(out, "wb") as fh:
+                      try:
+                          proc = subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=fh,
+                                                  stderr=subprocess.STDOUT, start_new_session=True)
+                      except OSError as exc:
+                          t.code = 127
+                          t.tail = "could not start `%s`: %s" % (argv[0], exc.strerror)
+                          break
+                      try:
+                          t.code = proc.wait(timeout=self.trial_timeout)
+                      except subprocess.TimeoutExpired:
+                          t.timed_out = True
+                          t.code = 124
+                      try:
+                          os.killpg(proc.pid, signal.SIGKILL)
+                      except OSError:
+                          pass
+                      if t.timed_out:
+                          proc.wait()
+                  with open(out, "rb") as fh:
+                      text = fh.read()[-4000:].decode("utf-8", "replace")
+                  t.missing += re.findall(r"(?:^|[\s:])([A-Za-z0-9_.+-]+): (?:command )?not found", text)
+                  lines = [ln for ln in text.splitlines() if ln.strip() and MARKER not in ln]
+                  t.tail = lines[-1].strip() if lines else ""
+                  if t.code != 0 or t.timed_out:
+                      break
+              with open(log) as fh:
+                  for line in fh:
+                      parts = line.rstrip("\n").split("\t")
+                      if len(parts) == 3:
+                          t.log.append((parts[0], parts[1], parts[2] == "1"))
+              return t
+
+          def prove_unit(self, u, start):
+              import time
+              base = self.trial(u)
+              if base.timed_out:
+                  self.skipped.append((u.label, "it did not finish within %d seconds even with every tool replaced" % self.trial_timeout))
+                  return
+              if base.code != 0:
+                  need = ""
+                  if base.missing:
+                      need = " It needs `%s`, which the sabotage test does not provide." % base.missing[0]
+                  elif base.tail:
+                      need = " Its last line was: %s" % short(base.tail, 90)
+                  self.skipped.append((u.label, "it fails even when every tool succeeds, so a sabotaged tool would prove nothing." + need))
+                  return
+              targets = []
+              for k, kind, _ in base.log:
+                  if kind == "runner" and k not in targets:
+                      targets.append(k)
+              _, files = self.names_in(u)
+              for f in sorted(files):
+                  rel = f[2:] if f.startswith("./") else f
+                  key = "file:" + os.path.normpath(rel)
+                  if os.path.normpath(rel) in self.repo.fileset and key not in targets:
+                      targets.append(key)
+              if not targets:
+                  self.skipped.append((u.label, "it runs no test or build tool that the sabotage test knows"))
+                  return
+              for key in targets[:10]:
+                  if time.time() - start > self.budget:
+                      self.skipped.append((u.label, "the time limit ran out before `%s` was tested" % show_key(key)))
+                      break
+                  t = self.trial(u, key)
+                  row = {"check": u.label, "tool": show_key(key), "key": key, "unit": u}
+                  if t.timed_out:
+                      row.update(result="unclear", detail="timed out with the tool failing")
+                  elif not t.ran(key):
+                      row.update(result="unclear", detail="the tool did not run")
+                  elif t.code != 0:
+                      row.update(result="caught", detail="the check failed, as it should")
+                  else:
+                      idx = next(i for i, e in enumerate(t.log) if e[0] == key)
+                      readers = [e[0] for e in t.log[idx + 1:] if e[2] and e[0] != key]
+                      if readers:
+                          row.update(result="unclear",
+                                     detail="`%s` read the tool's output. The test cannot tell what the real `%s` would decide" % (show_key(readers[0]), show_key(readers[0])))
+                      else:
+                          row.update(result="lost", detail="the check still passed")
+                  self.results.append(row)
+              self.apply(u)
+
+          # -- turning results into findings ---------------------------------------
+
+          def static_count(self, u, key):
+              n = 0
+              for text, base, errexit, pipefail, kind, holder in self.linter.scripts_of(u):
+                  for c in tokenize(text):
+                      if tool_key(runner_of(c.argv)) == key:
+                          n += 1
+              for argv, h in self.items(u):
+                  if "-c" in argv and (argv[0] in SHELLS):
+                      continue
+                  if tool_key(runner_of(argv)) == key:
+                      n += 1
+              for rel, body in self.linter.script_files(u):
+                  for c in tokenize(body):
+                      if tool_key(runner_of(c.argv)) == key:
+                          n += 1
+              return n
+
+          def line_of(self, u, key):
+              for text, base, errexit, pipefail, kind, holder in self.linter.scripts_of(u):
+                  for c in tokenize(text):
+                      r = tool_key(runner_of(c.argv))
+                      if r == key or (key.startswith("file:") and key[5:] in c.raw()):
+                          return base + c.line, True
+              for argv, h in self.items(u):
+                  if tool_key(runner_of(argv)) == key or (key.startswith("file:") and any(key[5:] in a for a in argv)):
+                      return key_line(h, "cmd", key_line(h, "script", u.line)), True
+              # The tool runs inside a script file. Point at its line in that file.
+              for rel, body in self.linter.script_files(u):
+                  for c in tokenize(body):
+                      if tool_key(runner_of(c.argv)) == key:
+                          return (rel, 1 + c.line), False
+              # Otherwise point at the command that runs the file.
+              _, files = self.names_in(u)
+              for text, base, errexit, pipefail, kind, holder in self.linter.scripts_of(u):
+                  for c in tokenize(text):
+                      if any(f in c.raw() for f in files):
+                          return base + c.line, False
+              for argv, h in self.items(u):
+                  if any(f in a for f in files for a in argv):
+                      return key_line(h, "cmd", key_line(h, "script", u.line)), False
+              return u.line, False
+
+          def apply(self, u):
+              mine = [f for f in self.linter.findings if f.check == u.label and f.tool]
+              for row in [r for r in self.results if r["unit"] is u]:
+                  key = row["key"]
+                  same = [f for f in mine if f.tool == key]
+                  if row["result"] == "lost":
+                      if same:
+                          for f in same:
+                              f.proven = True
+                          continue
+                      line, direct = self.line_of(u, key)
+                      where = "" if direct else " The call is inside a script file that this check runs, so reading the YAML alone does not show it."
+                      if isinstance(line, tuple):
+                          self.linter._file_override, line = line
+                          where = " %s runs this file, so reading the YAML alone does not show it." % u.label
+                      try:
+                          self.linter.add(
+                              "SM601", u, line,
+                              "Stalemate ran %s with `%s` made to fail on purpose. The check still passed, so it cannot catch a failure of `%s`.%s"
+                              % (u.label, show_key(key), show_key(key), where),
+                              "Make the failure reach the check: use `shell: bash` with `set -eo pipefail`, remove `|| true` and give the script files it runs the same treatment.",
+                              level="warning" if u.advisory else None, tool=key,
+                          )
+                      finally:
+                          self.linter._file_override = None
+                  elif row["result"] == "caught" and same and self.static_count(u, key) == 1:
+                      for f in same:
+                          f.disproved = True
+
+
+      def show_key(key):
+          return key[5:] if key and key.startswith("file:") else key
+
+
+      # ---------------------------------------------------------------------------
+      # Output
+
+
+      def esc(s):
+          return s.replace("%", "%25").replace("\r", "").replace("\n", " ")
+
+
+      def esc_prop(s):
+          return esc(s).replace(":", "%3A").replace(",", "%2C")
+
+
+
+      def sabotage_rows(linter):
+          p = getattr(linter, "prover", None)
+          if p is None:
+              return None, [], []
+          return p, p.results, p.skipped
+
+
+      RESULT_TEXT = {
+          "lost": "Still passed. A failure of this tool is lost.",
+          "caught": "Failed, as it should.",
+          "unclear": "Unclear",
+      }
+
+
+      def report(linter, fmt):
+          findings = linter.findings
+          active = [f for f in findings if not f.ignored and not f.disproved]
+          ignored = [f for f in findings if f.ignored]
+          disproved = [f for f in findings if f.disproved and not f.ignored]
+          prover, rows, skipped = sabotage_rows(linter)
+          errors = [f for f in active if f.level == "error"]
+          warnings = [f for f in active if f.level == "warning"]
+          files = sorted(linter.cfg.docs)
+          units = linter.cfg.units
+
+          if fmt == "json":
+              print(json.dumps({
+                  "version": VERSION,
+                  "files": files,
+                  "checks": [u.label for u in units if u.kind == "check"],
+                  "findings": [f.as_dict() for f in findings],
+                  "errors": len(errors),
+                  "warnings": len(warnings),
+                  "sabotage": None if prover is None else {
+                      "trials": prover.trials,
+                      "seconds": round(prover.seconds, 1),
+                      "results": [{k: v for k, v in r.items() if k != "unit"} for r in rows],
+                      "not_tested": [{"check": c, "reason": why} for c, why in skipped],
+                  },
+              }, indent=2))
+              return 1 if errors else 0
+
+          if not files:
+              print("Stalemate %s: no Chainguard Checks configuration in this repository, so there is nothing to check." % VERSION)
+              return 0
+
+          nchecks = sum(1 for u in units if u.kind == "check")
+          print("Stalemate %s read %d file%s with %d check%s." % (
+              VERSION, len(files), "" if len(files) == 1 else "s", nchecks, "" if nchecks == 1 else "s"))
+          for e in linter.cfg.errors:
+              print("note: " + e)
+          if not active:
+              print("Nothing to fix. Each check can fail and can run. Each one reaches only the hosts it lists.")
+          for f in active:
+              print("")
+              print("%s:%d: %s %s [%s] %s" % (f.file, f.line, f.level, f.rule, RULES[f.rule][1], f.check))
+              print("  " + f.message)
+              if f.proven:
+                  print("  Proof: Stalemate ran the check with `%s` made to fail. The check still passed." % show_key(f.tool))
+              print("  Fix: " + f.fix)
+              print("  Docs: " + DOC + RULES[f.rule][2])
+          if prover is not None and (prover.trials or skipped):
+              print("")
+              print("Sabotage test: %d run%s in %.1f seconds. Each run made one tool fail on purpose." % (
+                  prover.trials, "" if prover.trials == 1 else "s", prover.seconds))
+              for r in rows:
+                  detail = RESULT_TEXT[r["result"]] if r["result"] != "unclear" else "Unclear: " + r["detail"] + "."
+                  print("  %s with `%s` failing: %s" % (r["check"], r["tool"], detail))
+              for c, why in skipped:
+                  print("  %s not tested: %s" % (c, why))
+              for f in disproved:
+                  print("  %s:%d %s was dropped, because the check failed when `%s` failed." % (f.file, f.line, f.rule, show_key(f.tool)))
+          if ignored:
+              print("")
+              print("Ignored with a `stalemate: ignore` comment:")
+              for f in ignored:
+                  print("  %s:%d %s %s" % (f.file, f.line, f.rule, RULES[f.rule][1]))
+
+          if fmt == "checks":
+              print("")
+              print("::sandbox-summary::")
+              if active:
+                  print("**Stalemate found %d error%s and %d warning%s in the Checks configuration.**" % (
+                      len(errors), "" if len(errors) == 1 else "s", len(warnings), "" if len(warnings) == 1 else "s"))
+                  print("")
+                  print("| | Rule | Where | Check | Problem | Fix |")
+                  print("|---|---|---|---|---|---|")
+                  for f in active:
+                      cell = lambda s: s.replace("|", "\\|")
+                      proof = (" **Proven:** with `%s` made to fail, the check still passed." % show_key(f.tool)) if f.proven else ""
+                      print("| %s | %s %s | `%s:%d` | %s | %s%s | %s |" % (
+                          "Error" if f.level == "error" else "Warning", f.rule, RULES[f.rule][1], f.file, f.line,
+                          cell(f.check), cell(f.message), proof, cell(f.fix)))
+              else:
+                  print("**Stalemate found nothing to fix.** Each check can fail and can run. Each one reaches only the hosts it lists.")
+              if prover is not None and (rows or skipped):
+                  print("")
+                  print("### Sabotage test")
+                  print("Stalemate ran each check again in a scratch copy, with one tool made to fail on purpose (%d run%s, %.1f seconds)." % (
+                      prover.trials, "" if prover.trials == 1 else "s", prover.seconds))
+                  print("")
+                  if rows:
+                      print("| Check | Tool made to fail | Result |")
+                      print("|---|---|---|")
+                      for r in rows:
+                          detail = RESULT_TEXT[r["result"]] if r["result"] != "unclear" else "Unclear: " + r["detail"] + "."
+                          print("| %s | `%s` | %s |" % (r["check"], r["tool"], detail.replace("|", "\\|")))
+                  if skipped:
+                      print("")
+                      print("Not tested: " + "; ".join("%s (%s)" % (c, why) for c, why in skipped))
+                  if disproved:
+                      print("")
+                      print("Dropped after the test: " + ", ".join("%s at `%s:%d`" % (f.rule, f.file, f.line) for f in disproved))
+              if ignored:
+                  print("")
+                  print("Ignored on purpose: " + ", ".join("%s at `%s:%d`" % (f.rule, f.file, f.line) for f in ignored))
+              print("::end-sandbox-summary::")
+              for f in active[:50]:
+                  kind = "error" if f.level == "error" else "warning"
+                  title = "%s %s" % (f.rule, RULES[f.rule][1])
+                  print("::%s file=%s,line=%d,title=%s::%s Fix: %s" % (kind, esc_prop(f.file), f.line, esc_prop(title), esc(f.message), esc(f.fix)))
+          fail_on = os.environ.get("STALEMATE_FAIL_ON", "error").strip().lower()
+          if errors or (fail_on == "warning" and warnings):
+              return 1
+          return 0
+
+
+      def main(argv=None):
+          import argparse
+          p = argparse.ArgumentParser(prog="stalemate", description="Find Chainguard Checks that can never fail, never run or reach too far.")
+          p.add_argument("--root", default=os.environ.get("STALEMATE_ROOT", "."))
+          p.add_argument("--format", default="auto", choices=["auto", "text", "checks", "json"])
+          g = p.add_mutually_exclusive_group()
+          g.add_argument("--prove", dest="prove", action="store_true", default=None,
+                         help="run the sabotage test (on by default inside CI)")
+          g.add_argument("--no-prove", dest="prove", action="store_false", help="only read the configuration")
+          p.add_argument("--version", action="version", version=VERSION)
+          args = p.parse_args(argv)
+          in_ci = os.environ.get("CI") == "true" or bool(os.environ.get("CHAINGUARD_BASE_REVISION"))
+          fmt = args.format
+          if fmt == "auto":
+              fmt = "checks" if in_ci else "text"
+          prove = args.prove
+          if prove is None:
+              setting = os.environ.get("STALEMATE_PROVE", "auto").strip().lower()
+              prove = in_ci if setting == "auto" else setting in ("1", "on", "true", "yes")
+          linter = Linter(args.root)
+          linter.run(prove=prove)
+          return report(linter, fmt)
+
+
+      if __name__ == "__main__":
+          sys.exit(main())

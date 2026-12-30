@@ -1,0 +1,11 @@
+version: 1
+environment:
+  packages: [go, bash]
+checks:
+  test:
+    shell: bash
+    script: |
+      set -eo pipefail
+      go test -v ./... 2>&1 | tee /var/tmp/test.log
+  vet:
+    cmd: go vet ./...
