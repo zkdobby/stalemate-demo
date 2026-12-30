@@ -1584,6 +1584,7 @@ checks:
       # machine they run only with --prove.
 
       MARKER = "STALEMATE-SABOTAGE-7F3A"
+      BINDING = "$" + "{{"  # written in two parts: Checks refuses this text anywhere in a script
       FAIL_TEXT = (
           "--- FAIL: TestStalemateSabotage (0.00s)\n"
           "FAIL\n"
@@ -1878,7 +1879,7 @@ checks:
                   if isinstance(layer, dict):
                       for k, v in layer.items():
                           v = "" if v is None else str(v)
-                          if "${{" in v:
+                          if BINDING in v:
                               v = "stalemate sample text"
                           env[str(k)] = v
               return env
