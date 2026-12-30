@@ -38,3 +38,10 @@ func TestTotalUnknownCode(t *testing.T) {
 		t.Fatalf("Total(FREE) error = %v, want ErrUnknownCode", err)
 	}
 }
+
+func TestFreeShippingNeedsFiftyPounds(t *testing.T) {
+	got, err := TotalWithShipping(basket, "FREESHIP")
+	if err != nil || got != 3000+ShippingCents {
+		t.Fatalf("TotalWithShipping(FREESHIP) on a 30.00 basket = %d, %v, want %d", got, err, 3000+ShippingCents)
+	}
+}

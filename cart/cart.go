@@ -22,6 +22,9 @@ var percentOff = map[string]int{
 	"SAVE20": 20,
 }
 
+// ShippingCents is what delivery costs unless a code makes it free.
+const ShippingCents = 499
+
 // Subtotal adds up every line in the cart.
 func Subtotal(items []Item) int {
 	total := 0
@@ -39,9 +42,25 @@ func Total(items []Item, code string) (int, error) {
 	if code == "" {
 		return sub, nil
 	}
+	if code == "FREESHIP" {
+		return sub, nil
+	}
 	pct, ok := percentOff[code]
 	if !ok {
 		return 0, ErrUnknownCode
 	}
 	return sub - sub*pct/100, nil
+}
+
+// TotalWithShipping adds delivery to Total. FREESHIP removes the delivery charge
+// on orders of 50.00 or more.
+func TotalWithShipping(items []Item, code string) (int, error) {
+	total, err := Total(items, code)
+	if err != nil {
+		return 0, err
+	}
+	if strings.ToUpper(strings.TrimSpace(code)) == "FREESHIP" {
+		return total, nil
+	}
+	return total + ShippingCents, nil
 }

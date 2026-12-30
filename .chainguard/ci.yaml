@@ -3,9 +3,6 @@ environment:
   packages: [go, bash]
 checks:
   test:
-    shell: bash
-    script: |
-      set -eo pipefail
-      go test -v ./... 2>&1 | tee /var/tmp/test.log
+    cmd: [bash, scripts/test.sh]
   vet:
     cmd: go vet ./...
