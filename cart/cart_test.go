@@ -45,3 +45,11 @@ func TestFreeShippingNeedsFiftyPounds(t *testing.T) {
 		t.Fatalf("TotalWithShipping(FREESHIP) on a 30.00 basket = %d, %v, want %d", got, err, 3000+ShippingCents)
 	}
 }
+
+func TestFreeShippingOnLargeOrder(t *testing.T) {
+	big := []Item{{Name: "Teapot", Price: 5500, Quantity: 1}}
+	got, err := TotalWithShipping(big, "FREESHIP")
+	if err != nil || got != 5500 {
+		t.Fatalf("TotalWithShipping(FREESHIP) on a 55.00 basket = %d, %v, want 5500", got, err)
+	}
+}

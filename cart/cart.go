@@ -59,7 +59,7 @@ func TotalWithShipping(items []Item, code string) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	if strings.ToUpper(strings.TrimSpace(code)) == "FREESHIP" {
+	if strings.ToUpper(strings.TrimSpace(code)) == "FREESHIP" && total >= 5000 {
 		return total, nil
 	}
 	return total + ShippingCents, nil
